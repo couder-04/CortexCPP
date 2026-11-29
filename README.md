@@ -1,6 +1,6 @@
-# CortexCPP
+# <img src="cortexcpp-icon-1024.png" alt="CortexCPP icon" width="44"> CortexCPP
 
-![CortexCPP logo](LOGO.png)
+![CortexCPP: deep learning from scratch in C++17, zero dependencies](cortexcpp-social-preview.png)
 
 CortexCPP is a deep learning and machine learning library written from scratch in C++17, with no dependencies beyond the standard library.
 
