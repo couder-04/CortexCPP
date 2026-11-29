@@ -1,4 +1,5 @@
 # include "Softmax.hpp"
+#include <cmath>
 #include <limits>
 std::string softmax::name()const{
     return "softmax";

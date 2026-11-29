@@ -1,4 +1,5 @@
 #include "Sigmoid.hpp"
+#include <cmath>
 
 std::string sigmoid::name() const{// const means that it doesnt modeify the tensor
     return "sigmoid";

@@ -1,4 +1,5 @@
 #include "Tanh.hpp"
+#include <cmath>
 
 std::string TanH::name() const{// const means that it doesnt modeify the tensor
     return "tanh";
