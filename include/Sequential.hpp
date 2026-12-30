@@ -1,5 +1,6 @@
 # pragma once
 
+#include <memory>
 #include "Layer.hpp"
 #include <vector>
 #include<iostream>
