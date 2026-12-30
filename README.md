@@ -1,3 +1,5 @@
+<p align="center"><img src=".github/banner.svg" width="100%" alt="CortexCPP: Machine learning from scratch in C++17" /></p>
+
 # <img src="cortexcpp-icon-1024.png" alt="CortexCPP icon" width="44"> CortexCPP
 
 ![CortexCPP: deep learning from scratch in C++17, zero dependencies](cortexcpp-social-preview.png)
