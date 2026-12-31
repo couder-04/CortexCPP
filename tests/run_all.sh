@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CXX="${CXX:-c++}" OUT="${OUT:-build/tests}"
-export FLAGS="-std=c++17 -O1 -Iinclude"
+export FLAGS="${CXXFLAGS:--std=c++17 -O1} -Iinclude"
 mkdir -p "$OUT/obj"
 
 compile() { $CXX $FLAGS -c "$1" -o "$OUT/obj/$(echo "$1" | tr / _).o"; }
