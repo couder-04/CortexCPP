@@ -6,7 +6,8 @@ y3 = w31*x1 + w32*x2 + w33*x3 + w34*x4 + b3         */
     //  Y=  W * X + B
     // (fout ,1)= (fout , fin)*(fin ,1) + (fout,1)
 
-# include "Linear.hpp"
+#include "Linear.hpp"
+#include "detail/SimdKernels.hpp"
 #include <stdexcept>
 // constructor
 Linear::Linear(int in_features,int out_features):
@@ -36,21 +37,29 @@ std::string Linear:: name() const {
 }
 
 Tensor Linear:: forward(const Tensor& input){
-    if(input.get_shape().size()!=1){
+    const auto& in_shape = input.get_shape();
+    if(in_shape.size()!=1){
         throw std::runtime_error("Linear expects 1d input");
     }
-    if(input.get_shape()[0]!=in_features){
+    if(in_shape[0]!=in_features){
         throw std:: runtime_error("Input dim mis_match");
     }
-    Tensor out({out_features});
-    for (int i = 0; i < out_features; i++){// choose a row in W
-        float sum=bias.raw_data()[i];
-        for (int j = 0; j < in_features; j++){    
-            sum+=weights.at({i,j})*input.raw_data()[j];
-            // element wise mutiplication of the row [j] with X[j]
-        }
-        out.at({i})=sum;
+    const auto& w_shape = weights.get_shape();
+    if(w_shape.size() != 2 || w_shape[0] != out_features || w_shape[1] != in_features){
+        throw std::runtime_error("Linear weights shape mismatch");
     }
+    const auto& b_shape = bias.get_shape();
+    if(b_shape.size() != 1 || b_shape[0] != out_features){
+        throw std::runtime_error("Linear bias shape mismatch");
+    }
+
+    Tensor out({out_features});
+    cortex_simd::gemv_f32(
+        out_features, in_features,
+        weights.raw_data().data(),
+        input.raw_data().data(),
+        bias.raw_data().data(),
+        out.raw_data().data());
     return out;
 }       
 int Linear::get_in_features() const {
