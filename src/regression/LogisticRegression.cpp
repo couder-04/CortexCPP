@@ -1,4 +1,5 @@
 #include "LogisticRegression.hpp"
+#include "detail/SimdKernels.hpp"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -28,10 +29,22 @@ namespace{
         return z > 0 ? z + std::log1p(std::exp(-z)) : std::log1p(std::exp(z));
     }
 
+    // Computes sigmoid(z) - y and binary cross-entropy contribution with a single exp().
+    double sigmoid_err_and_loss(double z, int y, double& err){
+        if(z >= 0.0){
+            double e = std::exp(-z);
+            double p = 1.0 / (1.0 + e);
+            err = p - y;
+            return (z + std::log1p(e)) - y * z;
+        }
+        double e = std::exp(z);
+        double p = e / (1.0 + e);
+        err = p - y;
+        return std::log1p(e) - y * z;
+    }
+
     double row_dot(const float* row, const std::vector<double>& theta){
-        double s = 0.0;
-        for(std::size_t j = 0; j < theta.size(); ++j) s += row[j] * theta[j];
-        return s;
+        return cortex_simd::dot_f32_f64(row, theta.data(), theta.size());
     }
 
     bool converged_now(int it, double prev, double cost, double tol){
@@ -71,11 +84,23 @@ double LR::binary_cross_entropy(const Tensor& X, const std::vector<int>& y, cons
     const int d = X.get_shape()[1];
     if(static_cast<int>(theta.size()) != d) throw std::invalid_argument("binary_cross_entropy: theta size mismatch");
     const float* Xd = X.raw_data().data();
+    const double* th = theta.data();
+    const std::size_t ds = static_cast<std::size_t>(d);
     double s = 0.0;
-    for(int i = 0; i < n; ++i){
-        double z = row_dot(Xd + static_cast<std::size_t>(i) * d, theta);
+    int i = 0;
+    for(; i + 3 < n; i += 4){
+        const float* r0 = Xd + static_cast<std::size_t>(i) * ds;
+        double z0, z1, z2, z3;
+        cortex_simd::dot4_f32_f64(r0, r0 + ds, r0 + 2 * ds, r0 + 3 * ds, th, ds, z0, z1, z2, z3);
+        s += (softplus(z0) - y[static_cast<std::size_t>(i)] * z0)
+           + (softplus(z1) - y[static_cast<std::size_t>(i + 1)] * z1)
+           + (softplus(z2) - y[static_cast<std::size_t>(i + 2)] * z2)
+           + (softplus(z3) - y[static_cast<std::size_t>(i + 3)] * z3);
+    }
+    for(; i < n; ++i){
+        double z = cortex_simd::dot_f32_f64(Xd + static_cast<std::size_t>(i) * ds, th, ds);
         // -[y log s(z) + (1-y) log(1-s(z))] = softplus(z) - y z, which never takes log(0).
-        s += softplus(z) - y[i] * z;
+        s += softplus(z) - y[static_cast<std::size_t>(i)] * z;
     }
     return s / n;
 }
@@ -87,33 +112,86 @@ LR::BinaryResult LR::fit_binary(const Tensor& X, const std::vector<int>& y, cons
 
     const int n = X.get_shape()[0];
     const int d = X.get_shape()[1];
+    const std::size_t ds = static_cast<std::size_t>(d);
     const float* Xd = X.raw_data().data();
+    const int* yd = y.data();
+    const double inv_n = 1.0 / static_cast<double>(n);
+    const double neg_lr_over_n = -opt.learning_rate * inv_n;
 
     BinaryResult res;
-    res.theta.assign(d, 0.0);
-    std::vector<double> err(n), grad(d);
+    res.theta.assign(ds, 0.0);
+    std::vector<double> grad(ds, 0.0);
     double prev = 0.0;
 
     for(int it = 0; ; ++it){
+        const bool need_grad = (it < opt.max_iters);
         double cost = 0.0;
-        for(int i = 0; i < n; ++i){
-            double z = row_dot(Xd + static_cast<std::size_t>(i) * d, res.theta);
-            err[i] = sigmoid(z) - y[i];
-            cost += softplus(z) - y[i] * z;
+        if(need_grad) std::fill(grad.begin(), grad.end(), 0.0);
+
+        if(it == 0){
+            // Initial theta = 0 -> z = 0, sigmoid(0) = 0.5, softplus(0) = ln(2).
+            cost = std::log(2.0);
+            if(need_grad){
+                int i = 0;
+                for(; i + 3 < n; i += 4){
+                    const float* r0 = Xd + static_cast<std::size_t>(i) * ds;
+                    cortex_simd::axpy4_f32_f64(grad.data(), r0, r0 + ds, r0 + 2 * ds, r0 + 3 * ds,
+                                               0.5 - yd[i], 0.5 - yd[i + 1], 0.5 - yd[i + 2], 0.5 - yd[i + 3], ds);
+                }
+                for(; i < n; ++i){
+                    cortex_simd::axpy_f32_f64(grad.data(), Xd + static_cast<std::size_t>(i) * ds, 0.5 - yd[i], ds);
+                }
+            }
+        } else {
+            const double* th = res.theta.data();
+            int i = 0;
+            if(need_grad){
+                for(; i + 3 < n; i += 4){
+                    const float* r0 = Xd + static_cast<std::size_t>(i) * ds;
+                    const float* r1 = r0 + ds;
+                    const float* r2 = r1 + ds;
+                    const float* r3 = r2 + ds;
+                    double z0, z1, z2, z3;
+                    cortex_simd::dot4_f32_f64(r0, r1, r2, r3, th, ds, z0, z1, z2, z3);
+                    double e0, e1, e2, e3;
+                    cost += sigmoid_err_and_loss(z0, yd[i], e0)
+                          + sigmoid_err_and_loss(z1, yd[i + 1], e1)
+                          + sigmoid_err_and_loss(z2, yd[i + 2], e2)
+                          + sigmoid_err_and_loss(z3, yd[i + 3], e3);
+                    cortex_simd::axpy4_f32_f64(grad.data(), r0, r1, r2, r3, e0, e1, e2, e3, ds);
+                }
+                for(; i < n; ++i){
+                    const float* row = Xd + static_cast<std::size_t>(i) * ds;
+                    double z = cortex_simd::dot_f32_f64(row, th, ds);
+                    double e = 0.0;
+                    cost += sigmoid_err_and_loss(z, yd[i], e);
+                    cortex_simd::axpy_f32_f64(grad.data(), row, e, ds);
+                }
+            } else {
+                for(; i + 3 < n; i += 4){
+                    const float* r0 = Xd + static_cast<std::size_t>(i) * ds;
+                    double z0, z1, z2, z3;
+                    cortex_simd::dot4_f32_f64(r0, r0 + ds, r0 + 2 * ds, r0 + 3 * ds, th, ds, z0, z1, z2, z3);
+                    cost += (softplus(z0) - yd[i] * z0)
+                          + (softplus(z1) - yd[i + 1] * z1)
+                          + (softplus(z2) - yd[i + 2] * z2)
+                          + (softplus(z3) - yd[i + 3] * z3);
+                }
+                for(; i < n; ++i){
+                    double z = cortex_simd::dot_f32_f64(Xd + static_cast<std::size_t>(i) * ds, th, ds);
+                    cost += softplus(z) - yd[i] * z;
+                }
+            }
+            cost *= inv_n;
         }
-        cost /= n;
+
         res.cost_history.push_back(cost);
         if(!std::isfinite(cost)) throw std::runtime_error("fit_binary: cost diverged; lower the learning rate");
         if(converged_now(it, prev, cost, opt.tolerance)){ res.converged = true; break; }
         if(it == opt.max_iters) break;
         prev = cost;
 
-        std::fill(grad.begin(), grad.end(), 0.0);
-        for(int i = 0; i < n; ++i){
-            const float* row = Xd + static_cast<std::size_t>(i) * d;
-            for(int j = 0; j < d; ++j) grad[j] += row[j] * err[i];
-        }
-        for(int j = 0; j < d; ++j) res.theta[j] -= opt.learning_rate * grad[j] / n;
+        cortex_simd::axpy_f64(res.theta.data(), grad.data(), neg_lr_over_n, ds);
         res.iterations = it + 1;
     }
     return res;
@@ -125,9 +203,23 @@ std::vector<double> LR::predict_proba(const Tensor& X, const std::vector<double>
     }
     const int n = X.get_shape()[0];
     const int d = X.get_shape()[1];
+    const std::size_t ds = static_cast<std::size_t>(d);
     const float* Xd = X.raw_data().data();
-    std::vector<double> p(n);
-    for(int i = 0; i < n; ++i) p[i] = sigmoid(row_dot(Xd + static_cast<std::size_t>(i) * d, theta));
+    const double* th = theta.data();
+    std::vector<double> p(static_cast<std::size_t>(n));
+    int i = 0;
+    for(; i + 3 < n; i += 4){
+        const float* r0 = Xd + static_cast<std::size_t>(i) * ds;
+        double z0, z1, z2, z3;
+        cortex_simd::dot4_f32_f64(r0, r0 + ds, r0 + 2 * ds, r0 + 3 * ds, th, ds, z0, z1, z2, z3);
+        p[static_cast<std::size_t>(i)]     = sigmoid(z0);
+        p[static_cast<std::size_t>(i + 1)] = sigmoid(z1);
+        p[static_cast<std::size_t>(i + 2)] = sigmoid(z2);
+        p[static_cast<std::size_t>(i + 3)] = sigmoid(z3);
+    }
+    for(; i < n; ++i){
+        p[static_cast<std::size_t>(i)] = sigmoid(cortex_simd::dot_f32_f64(Xd + static_cast<std::size_t>(i) * ds, th, ds));
+    }
     return p;
 }
 
@@ -183,9 +275,7 @@ double LR::best_f1_threshold(const std::vector<int>& y, const std::vector<double
 
 double LR::decision_value(const std::vector<double>& theta, const std::vector<double>& x){
     if(theta.size() != x.size()) throw std::invalid_argument("decision_value: size mismatch");
-    double s = 0.0;
-    for(std::size_t j = 0; j < x.size(); ++j) s += theta[j] * x[j];
-    return s;
+    return cortex_simd::dot_f64(theta.data(), x.data(), x.size());
 }
 
 double LR::boundary_x2(const std::vector<double>& theta, double x1, double threshold){
@@ -219,6 +309,7 @@ std::vector<std::vector<double>> LR::fit_one_vs_rest(const Tensor& X, const std:
     check_design(X, labels.size(), "fit_one_vs_rest");
     check_labels(labels, num_classes, "fit_one_vs_rest");
     std::vector<std::vector<double>> thetas;
+    thetas.reserve(static_cast<std::size_t>(num_classes));
     std::vector<int> yc(labels.size());
     for(int c = 0; c < num_classes; ++c){
         for(std::size_t i = 0; i < labels.size(); ++i) yc[i] = labels[i] == c ? 1 : 0;
@@ -229,13 +320,29 @@ std::vector<std::vector<double>> LR::fit_one_vs_rest(const Tensor& X, const std:
 
 std::vector<int> LR::predict_one_vs_rest(const Tensor& X, const std::vector<std::vector<double>>& thetas){
     if(thetas.empty()) throw std::invalid_argument("predict_one_vs_rest: no models");
-    std::vector<std::vector<double>> probs;
-    for(const auto& t : thetas) probs.push_back(predict_proba(X, t));
-    std::vector<int> out(probs[0].size());
-    for(std::size_t i = 0; i < out.size(); ++i){
+    if(X.get_shape().size() != 2){
+        throw std::invalid_argument("predict_proba: X must be {n, k+1} with k+1 == theta size");
+    }
+    const int n = X.get_shape()[0];
+    const int d = X.get_shape()[1];
+    for(const auto& t : thetas){
+        if(static_cast<int>(t.size()) != d){
+            throw std::invalid_argument("predict_proba: X must be {n, k+1} with k+1 == theta size");
+        }
+    }
+    const float* Xd = X.raw_data().data();
+    const std::size_t ds = static_cast<std::size_t>(d);
+    const std::size_t C = thetas.size();
+    std::vector<int> out(static_cast<std::size_t>(n));
+    for(int i = 0; i < n; ++i){
+        const float* row = Xd + static_cast<std::size_t>(i) * ds;
         int best = 0;
-        for(std::size_t c = 1; c < probs.size(); ++c) if(probs[c][i] > probs[best][i]) best = static_cast<int>(c);
-        out[i] = best;
+        double best_p = sigmoid(row_dot(row, thetas[0]));
+        for(std::size_t c = 1; c < C; ++c){
+            double p = sigmoid(row_dot(row, thetas[c]));
+            if(p > best_p){ best_p = p; best = static_cast<int>(c); }
+        }
+        out[static_cast<std::size_t>(i)] = best;
     }
     return out;
 }
@@ -248,11 +355,21 @@ namespace{
         double mx = -INFINITY;
         for(std::size_t c = 0; c < theta.size(); ++c){
             p[c] = row_dot(row, theta[c]);
-            mx = std::max(mx, p[c]);
+            if(p[c] > mx) mx = p[c];
         }
         double sum = 0.0;
         for(double& v : p){ v = std::exp(v - mx); sum += v; }
-        for(double& v : p) v /= sum;
+        const double inv_sum = 1.0 / sum;
+        for(double& v : p) v *= inv_sum;
+    }
+
+    void softmax_inplace(double* p, int C){
+        double mx = p[0];
+        for(int c = 1; c < C; ++c) if(p[c] > mx) mx = p[c];
+        double sum = 0.0;
+        for(int c = 0; c < C; ++c){ p[c] = std::exp(p[c] - mx); sum += p[c]; }
+        const double inv_sum = 1.0 / sum;
+        for(int c = 0; c < C; ++c) p[c] *= inv_sum;
     }
 }
 
@@ -263,36 +380,87 @@ LR::SoftmaxResult LR::fit_softmax(const Tensor& X, const std::vector<int>& label
     check_options(opt, "fit_softmax");
     const int n = X.get_shape()[0];
     const int d = X.get_shape()[1];
+    const std::size_t ds = static_cast<std::size_t>(d);
+    const std::size_t cs = static_cast<std::size_t>(num_classes);
     const float* Xd = X.raw_data().data();
+    const int* ld = labels.data();
+    const double inv_n = 1.0 / static_cast<double>(n);
+    const double neg_lr_over_n = -opt.learning_rate * inv_n;
 
     SoftmaxResult res;
-    res.theta.assign(num_classes, std::vector<double>(d, 0.0));
-    std::vector<std::vector<double>> grad(num_classes, std::vector<double>(d));
-    std::vector<double> p(num_classes);
+    std::vector<double> theta_flat(cs * ds, 0.0);
+    std::vector<double> grad_flat(cs * ds, 0.0);
+    std::vector<double> pbuf(4 * cs, 0.0);
     double prev = 0.0;
 
     for(int it = 0; ; ++it){
-        for(auto& g : grad) std::fill(g.begin(), g.end(), 0.0);
+        const bool need_grad = (it < opt.max_iters);
+        if(need_grad) std::fill(grad_flat.begin(), grad_flat.end(), 0.0);
         double cost = 0.0;
-        for(int i = 0; i < n; ++i){
-            const float* row = Xd + static_cast<std::size_t>(i) * d;
-            softmax_row(row, res.theta, p);
-            cost -= std::log(std::max(p[labels[i]], 1e-300));
+
+        int i = 0;
+        for(; i + 3 < n; i += 4){
+            const float* r0 = Xd + static_cast<std::size_t>(i) * ds;
+            const float* r1 = r0 + ds;
+            const float* r2 = r1 + ds;
+            const float* r3 = r2 + ds;
+            double* p0 = pbuf.data();
+            double* p1 = p0 + cs;
+            double* p2 = p1 + cs;
+            double* p3 = p2 + cs;
             for(int c = 0; c < num_classes; ++c){
-                double e = p[c] - (labels[i] == c ? 1.0 : 0.0);
-                for(int j = 0; j < d; ++j) grad[c][j] += row[j] * e;
+                const double* tc = &theta_flat[static_cast<std::size_t>(c) * ds];
+                cortex_simd::dot4_f32_f64(r0, r1, r2, r3, tc, ds, p0[c], p1[c], p2[c], p3[c]);
+            }
+            softmax_inplace(p0, num_classes);
+            softmax_inplace(p1, num_classes);
+            softmax_inplace(p2, num_classes);
+            softmax_inplace(p3, num_classes);
+            cost -= std::log(std::max(p0[ld[i]], 1e-300))
+                  + std::log(std::max(p1[ld[i + 1]], 1e-300))
+                  + std::log(std::max(p2[ld[i + 2]], 1e-300))
+                  + std::log(std::max(p3[ld[i + 3]], 1e-300));
+            if(need_grad){
+                for(int c = 0; c < num_classes; ++c){
+                    const double e0 = p0[c] - (ld[i] == c ? 1.0 : 0.0);
+                    const double e1 = p1[c] - (ld[i + 1] == c ? 1.0 : 0.0);
+                    const double e2 = p2[c] - (ld[i + 2] == c ? 1.0 : 0.0);
+                    const double e3 = p3[c] - (ld[i + 3] == c ? 1.0 : 0.0);
+                    cortex_simd::axpy4_f32_f64(&grad_flat[static_cast<std::size_t>(c) * ds],
+                                               r0, r1, r2, r3, e0, e1, e2, e3, ds);
+                }
             }
         }
-        cost /= n;
+        for(; i < n; ++i){
+            const float* row = Xd + static_cast<std::size_t>(i) * ds;
+            double* p0 = pbuf.data();
+            for(int c = 0; c < num_classes; ++c){
+                p0[c] = cortex_simd::dot_f32_f64(row, &theta_flat[static_cast<std::size_t>(c) * ds], ds);
+            }
+            softmax_inplace(p0, num_classes);
+            cost -= std::log(std::max(p0[ld[i]], 1e-300));
+            if(need_grad){
+                for(int c = 0; c < num_classes; ++c){
+                    const double e = p0[c] - (ld[i] == c ? 1.0 : 0.0);
+                    cortex_simd::axpy_f32_f64(&grad_flat[static_cast<std::size_t>(c) * ds], row, e, ds);
+                }
+            }
+        }
+        cost *= inv_n;
         res.cost_history.push_back(cost);
         if(!std::isfinite(cost)) throw std::runtime_error("fit_softmax: cost diverged; lower the learning rate");
         if(converged_now(it, prev, cost, opt.tolerance)){ res.converged = true; break; }
         if(it == opt.max_iters) break;
         prev = cost;
 
-        for(int c = 0; c < num_classes; ++c)
-            for(int j = 0; j < d; ++j) res.theta[c][j] -= opt.learning_rate * grad[c][j] / n;
+        cortex_simd::axpy_f64(theta_flat.data(), grad_flat.data(), neg_lr_over_n, cs * ds);
         res.iterations = it + 1;
+    }
+
+    res.theta.assign(cs, std::vector<double>(ds));
+    for(int c = 0; c < num_classes; ++c){
+        const double* src = &theta_flat[static_cast<std::size_t>(c) * ds];
+        std::copy(src, src + ds, res.theta[static_cast<std::size_t>(c)].begin());
     }
     return res;
 }
@@ -306,8 +474,8 @@ std::vector<std::vector<double>> LR::predict_proba_softmax(const Tensor& X,
     const int n = X.get_shape()[0];
     const int d = X.get_shape()[1];
     const float* Xd = X.raw_data().data();
-    std::vector<std::vector<double>> out(n, std::vector<double>(theta.size()));
-    for(int i = 0; i < n; ++i) softmax_row(Xd + static_cast<std::size_t>(i) * d, theta, out[i]);
+    std::vector<std::vector<double>> out(static_cast<std::size_t>(n), std::vector<double>(theta.size()));
+    for(int i = 0; i < n; ++i) softmax_row(Xd + static_cast<std::size_t>(i) * static_cast<std::size_t>(d), theta, out[static_cast<std::size_t>(i)]);
     return out;
 }
 

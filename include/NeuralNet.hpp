@@ -70,10 +70,10 @@ class NeuralNet{
         std::vector<double> params_;
         std::vector<std::size_t> w_offset_, b_offset_;
 
+        struct Workspace;
+
         void check_data(const Tensor& X, const Tensor& Y, const char* fn) const;
-        // Runs one sample forward, keeping every layer's z and a for backprop.
-        void forward_cache(const float* x, std::vector<std::vector<double>>& zs,
-                           std::vector<std::vector<double>>& as) const;
-        double batch_gradients(const Tensor& X, const Tensor& Y, const std::vector<int>& rows,
-                               const Losses::Loss& loss, std::vector<double>* grad) const;
+        double batch_eval_or_grad(const Tensor& X, const Tensor& Y, const int* rows, int B,
+                                  const Losses::Loss& loss, std::vector<double>* grad,
+                                  Workspace& ws) const;
 };
